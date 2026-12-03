@@ -67,6 +67,7 @@ conn = db.connect(conn_string)
 st.session_state['mock_trading_conn'] = conn
 
 SLOTS = ['1차', '2차', '3차']
+SPLIT_COUNTS = list(range(1, 11))   # 슬롯별 분할 매수 횟수 선택값
 DEFAULT_INIT_CASH = 10_000_000
 UP_COLOR, DOWN_COLOR = '#16a34a', '#dc2626'
 
@@ -439,6 +440,31 @@ def save_trade(tracker_id, trade_dt, slot, trade_tp, price, qty, reason=None):
     ], "매매 저장")
 
 
+# 분할 매수 저장: [(단가, 수량), ...] 를 매수 거래 여러 건으로 한 트랜잭션에 저장, 현재가는 마지막 단가로 갱신
+def save_split_buys(tracker_id, trade_dt, slot, orders, reason=None):
+    reason = (reason or '').strip() or None
+    return run_write([
+        ("""INSERT INTO public.mock_tracker_trade (tracker_id, trade_dt, slot, trade_tp, price, qty, reason, crt_dt)
+            VALUES (%s, %s, %s, 'B', %s, %s, %s, now())""", (tracker_id, trade_dt, slot, price, qty, reason))
+        for price, qty in orders
+    ] + [
+        ("""INSERT INTO public.mock_tracker_price (tracker_id, slot, cur_price, mod_dt) VALUES (%s, %s, %s, now())
+            ON CONFLICT (tracker_id, slot) DO UPDATE SET cur_price = EXCLUDED.cur_price, mod_dt = now()""",
+         (tracker_id, slot, orders[-1][0])),
+    ], "분할 매수 저장")
+
+
+def split_buy_qty(cash, prices):
+    """가용현금을 분할 횟수로 균등 배분한 회차별 매수수량 (주 단위 절사로 남은 금액은 다음 회차로 이월, 단가 미입력은 0)"""
+    remain, qtys = cash, []
+    for i, price in enumerate(prices):
+        budget = remain / (len(prices) - i)
+        qty = int(budget // price) if price else 0
+        qtys.append(qty)
+        remain -= qty * price if price else budget   # 미입력 회차는 배정 금액을 남겨둔 것으로 계산
+    return qtys
+
+
 def save_price(tracker_id, slot, price):
     return run_write([
         ("""INSERT INTO public.mock_tracker_price (tracker_id, slot, cur_price, mod_dt) VALUES (%s, %s, %s, now())
@@ -804,13 +830,24 @@ else:
         if sell_mode:
             c1, c2, c3, c4, c5, c6 = st.columns([1, 1.3, 2, 2, 1.2, 0.9], vertical_alignment="bottom")
         else:
-            c1, c2, c3, c4, c6 = st.columns([1, 1.3, 2, 3.8, 0.9], vertical_alignment="bottom")
+            buy_cols = [1.4, 1.8, 1.4, 1.9, 2.4, 1.1]
+            c1, c2, c_split, c3, c4, c6 = st.columns(buy_cols, vertical_alignment="bottom")
+            split_box = st.container()   # 분할 2회차부터의 단가 입력 행 (사유 입력란 위)
         # 사유는 거래 입력 행 아래 줄에 전체 너비로 표시 (매수/매도 버튼 처리 전에 값을 읽어야 하므로 여기서 생성)
         reason = st.container().text_area("사유", max_chars=500, placeholder="매매 사유 (선택)", height=100,
                                           key=f"mock_reason_{tracker_id}_{nonce}")
         slot = c1.selectbox("슬롯", SLOTS, key=f"mock_slot_{tracker_id}")
         trade_date = c2.date_input("매매일자", datetime.now(), format="YYYY-MM-DD", key=f"mock_dt_{tracker_id}")
-        price = c3.container(key=f"mt_price_box_{tracker_id}").number_input("단가 (원)", min_value=0, step=100, value=None, placeholder="0",
+        split_cnt = 1
+        if not sell_mode:
+            # 슬롯을 바꾸면 위젯 상태가 지워지므로 슬롯별 설정값은 별도로 보관
+            split_cfg = st.session_state.setdefault('mock_split_cfg', {})
+            split_key = f"mock_split_{tracker_id}_{slot}"
+            if split_key not in st.session_state:
+                st.session_state[split_key] = split_cfg.get((tracker_id, slot), 1)
+            split_cnt = c_split.selectbox("분할 매수", SPLIT_COUNTS, key=split_key, format_func=lambda n: f"{n}회")
+            split_cfg[(tracker_id, slot)] = split_cnt
+        price = c3.container(key=f"mt_price_box_{tracker_id}").number_input("단가 (원)" if split_cnt == 1 else "단가 1 (원)", min_value=0, step=100, value=None, placeholder="0",
                                 key=f"mock_price_{tracker_id}_{nonce}")
 
         if sell_mode:
@@ -831,22 +868,41 @@ else:
                     st.session_state['mock_msg'] = f"{name} {slot} {qty:,}주 매도 (실현손익 {signed(pl, '원')})"
                     st.rerun()
         else:
-            buy_qty = int(cash // price) if price else 0
-            if price:
-                expect = (f"<b>{buy_qty:,}주</b> 매수 가능<br>{buy_qty * price:,.0f}원 투입 · 잔여 "
-                          f"{cash - buy_qty * price:,.0f}원")
-            else:
-                expect = "단가 입력 시 자동 계산"
-            c4.markdown(f"<div class='mt-expect'><div>{expect}</div></div>",
-                        unsafe_allow_html=True)
+            # 단가 입력란을 분할 횟수만큼 표시 (첫 행과 같은 열 배치로 단가 옆에 회차별 예상 수량)
+            prices, expect_cols = [price], [c4]
+            for i in range(2, split_cnt + 1):
+                cols = split_box.columns(buy_cols, vertical_alignment="bottom")
+                prices.append(cols[3].container(key=f"mt_price_box_{tracker_id}_{i}").number_input(
+                    f"단가 {i} (원)", min_value=0, step=100, value=None, placeholder="0",
+                    key=f"mock_price_{tracker_id}_{nonce}_{i}"))
+                expect_cols.append(cols[4])
+
+            qtys = split_buy_qty(cash, prices)
+            buy_qty = sum(qtys)
+            buy_amt = sum(q * p for q, p in zip(qtys, prices) if p)
+            for col, p, q in zip(expect_cols, prices, qtys):
+                if not p:
+                    expect = "단가 입력 시 자동 계산"
+                elif split_cnt == 1:
+                    expect = f"<b>{q:,}주</b> 매수 가능<br>{q * p:,.0f}원 투입 · 잔여 {cash - q * p:,.0f}원"
+                else:
+                    expect = f"<b>{q:,}주</b> 매수 가능<br>{q * p:,.0f}원 투입"
+                col.markdown(f"<div class='mt-expect'><div>{expect}</div></div>", unsafe_allow_html=True)
+            if split_cnt > 1 and buy_qty:
+                split_box.markdown(f"합계 **{buy_qty:,}주** · 평균단가 {buy_amt / buy_qty:,.0f}원 · "
+                                   f"{buy_amt:,.0f}원 투입 · 잔여 {cash - buy_amt:,.0f}원")
+
             if c6.button("매수", type="primary", use_container_width=True, key=f"mock_buy_{tracker_id}"):
-                if not price:
-                    st.error("단가를 입력하세요.")
-                elif buy_qty <= 0:
-                    st.error("가용 현금이 부족합니다.")
-                elif save_trade(tracker_id, trade_date.strftime('%Y%m%d'), slot, 'B', price, buy_qty, reason):
+                missing = [str(i) for i, p in enumerate(prices, 1) if not p]
+                if missing:
+                    st.error("단가를 입력하세요." if split_cnt == 1 else f"단가 {', '.join(missing)}을(를) 입력하세요.")
+                elif min(qtys) <= 0:
+                    st.error("가용 현금이 부족합니다." if split_cnt == 1 else
+                             "가용 현금이 부족해 1주도 살 수 없는 회차가 있습니다. 분할 횟수를 줄이세요.")
+                elif save_split_buys(tracker_id, trade_date.strftime('%Y%m%d'), slot, list(zip(prices, qtys)), reason):
                     st.session_state[f"mock_nonce_{tracker_id}"] = nonce + 1
-                    st.session_state['mock_msg'] = f"{name} {slot} {buy_qty:,}주 매수 ({buy_qty * price:,.0f}원)"
+                    split_txt = f" {split_cnt}회 분할" if split_cnt > 1 else ""
+                    st.session_state['mock_msg'] = f"{name} {slot}{split_txt} {buy_qty:,}주 매수 ({buy_amt:,.0f}원)"
                     st.rerun()
 
     # 수익률 추이 (거래 시점별 전체 수익률, 거래 시점 평가는 슬롯별 최근 체결가 기준)
