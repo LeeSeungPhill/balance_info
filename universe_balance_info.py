@@ -71,21 +71,21 @@ class GridToolbarPanel {
                 : '총 ' + shown.toLocaleString() + ' / ' + total.toLocaleString() + '건';
         };
 
-        let select = null;
-        if (cfg.selectField) {
+        const selects = cfg.selects.map(sel => {
             const label = document.createElement('span');
-            label.innerText = cfg.selectField;
+            label.innerText = sel.field;
             this.eGui.appendChild(label);
-            select = document.createElement('select');
+            const select = document.createElement('select');
             select.style.cssText = ctrlCss;
-            ['전체'].concat(cfg.selectOptions).forEach(v => {
+            ['전체'].concat(sel.options).forEach(v => {
                 const opt = document.createElement('option');
                 opt.value = v;
                 opt.text = v;
                 select.appendChild(opt);
             });
             this.eGui.appendChild(select);
-        }
+            return {field: sel.field, el: select};
+        });
 
         let check = null;
         if (cfg.checkField) {
@@ -106,9 +106,11 @@ class GridToolbarPanel {
 
         const applyFilter = () => {
             const model = {};
-            if (select && select.value !== '전체') {
-                model[cfg.selectField] = {filterType: 'text', type: 'equals', filter: select.value};
-            }
+            selects.forEach(s => {
+                if (s.el.value !== '전체') {
+                    model[s.field] = {filterType: 'text', type: 'equals', filter: s.el.value};
+                }
+            });
             if (check && check.checked) {
                 model[cfg.checkField] = {filterType: 'number', type: 'greaterThan', filter: 0};
             }
@@ -118,7 +120,7 @@ class GridToolbarPanel {
             }
             api.setFilterModel(Object.keys(model).length ? model : null);
         };
-        if (select) { select.addEventListener('change', applyFilter); }
+        selects.forEach(s => s.el.addEventListener('change', applyFilter));
         if (check) { check.addEventListener('change', applyFilter); }
         search.addEventListener('input', applyFilter);
 
@@ -136,7 +138,7 @@ class GridToolbarPanel {
         refresh.innerText = '새로고침';
         refresh.style.cssText = btnCss + 'background:#f0f2f6;color:#31333f;border:1px solid #ccc;';
         refresh.addEventListener('click', () => {
-            if (select) { select.value = '전체'; }
+            selects.forEach(s => { s.el.value = '전체'; });
             if (check) { check.checked = false; }
             search.value = '';
             api.setFilterModel(null);
@@ -174,14 +176,15 @@ function(p) {
 
 
 def configure_grid_toolbar(gb, search_field='종목명', select_field=None, select_options=None,
-                           check_field=None, check_label=None, apply_button=False):
+                           check_field=None, check_label=None, apply_button=False, extra_selects=()):
     """그리드 하단 상태바에 툴바를 붙인다. 데이터프레임에 '_refresh_nonce' (apply_button 이면 '_apply_nonce'도) 컬럼이 있어야 한다.
+    콤보가 더 필요하면 extra_selects 에 (컬럼명, 항목 리스트) 를 추가한다.
     check_field 를 주면 check_label 체크박스가 추가되고, 체크 시 check_field(숫자 컬럼) > 0 인 행만 표시한다.
     AgGrid 호출 시 update_on=['filterChanged'], should_grid_return=GRID_RETURN_GATE_JS, server_sync_strategy='server_wins' 와 함께 사용."""
+    selects = ([(select_field, select_options or [])] if select_field else []) + list(extra_selects)
     config = json.dumps({
         'searchField': search_field,
-        'selectField': select_field,
-        'selectOptions': list(select_options or []),
+        'selects': [{'field': field, 'options': list(options)} for field, options in selects],
         'checkField': check_field,
         'checkLabel': check_label or check_field,
         'applyButton': apply_button,
@@ -190,9 +193,8 @@ def configure_grid_toolbar(gb, search_field='종목명', select_field=None, sele
     if apply_button:
         gb.configure_column('_apply_nonce', hide=True)
     # 엔터프라이즈 모듈 사용 시 기본 필터가 Set 필터이므로, 툴바가 쓰는 컬럼은 텍스트 필터로 지정
-    for field in (search_field, select_field):
-        if field:
-            gb.configure_column(field, filter='agTextColumnFilter')
+    for field in [search_field] + [field for field, _ in selects]:
+        gb.configure_column(field, filter='agTextColumnFilter')
     if check_field:
         gb.configure_column(check_field, filter='agNumberColumnFilter')
     gb.configure_grid_options(statusBar={'statusPanels': [
@@ -1682,7 +1684,8 @@ else:
         cur_price = kis_conn.cursor()
         cur_price.execute("""
             SELECT code, sign_resist_price, sign_support_price, end_target_price, end_loss_price, trading_plan,
-                   ((sign_support_price - purchase_price) * purchase_amount)::int AS support_pnl
+                   ((sign_support_price - purchase_price) * purchase_amount)::int AS support_pnl,
+                   reserve_date, reserve_price, reserve_qty
               FROM "stockBalance_stock_balance"
              WHERE acct_no = %s AND proc_yn = 'Y'
         """, (str(acct_no),))
@@ -1694,6 +1697,13 @@ else:
 
         # 지지가손익금액: 지지가 도달 시 종목별 손익 ((지지가 - 매입단가) * 매입수량, 트레이딩풀 기준, 조회용)
         df0['지지가손익금액'] = df0['코드'].map(lambda c: int(price_map[c][5] or 0) if c in price_map else 0.0)
+
+        # 예약종료일/예약단가/예약수량 (조회용, 예약이 없으면 빈값/0)
+        reserve_dates = {c: v[6] or '' for c, v in price_map.items()}
+        df0['예약종료일'] = df0['코드'].map(
+            lambda c: '-'.join(filter(None, (reserve_dates.get(c, '')[:4], reserve_dates.get(c, '')[4:6], reserve_dates.get(c, '')[6:8]))))
+        df0['예약단가'] = df0['코드'].map(lambda c: int(price_map[c][7] or 0) if c in price_map else 0.0)
+        df0['예약수량'] = df0['코드'].map(lambda c: int(price_map[c][8] or 0) if c in price_map else 0.0)
 
         # 매매계획 (trading_plan): 일반=NULL, 투자='i', 홀딩='h', 'e': '정리'
         # 트레이딩풀(stockBalance_stock_balance)에 없는 종목/현금은 '' 로 표시하고 편집 불가
@@ -1732,7 +1742,8 @@ else:
         )
 
         column_list = ['매입단가', '매입수량', '매입금액', '현재가', '평가금액', '손익률(%)', '손익금액', '비중(%)',
-                       '저항가', '지지가', '최종목표가', '최종이탈가', '지지가손익금액']
+                       '저항가', '지지가', '최종목표가', '최종이탈가', '지지가손익금액',
+                       '예약단가', '예약수량']
 
         # 숫자 포맷을 JS 코드로 적용 (정렬 문제 방지)
         number_format_js = JsCode("""
@@ -2782,21 +2793,15 @@ if len(output) > 0:
         # Streamlit 앱 구성
         st.title("KIS 예약정보 조회")
         
-        all_types = reserve_df['예약구분'].unique()
-        예약구분리스트 = [t for t in all_types if t in ('현금매수', '현금매도')]
-        선택예약구분 = st.selectbox("예약구분을 선택하세요", 예약구분리스트)
-
-        선택예약구분_df = reserve_df[reserve_df['예약구분'] == 선택예약구분].copy()
-
-        선택예약구분_df['예약시작일'] = pd.to_datetime(선택예약구분_df['예약시작일'], format='%Y%m%d').dt.strftime('%Y/%m/%d')
-        선택예약구분_df['예약종료일'] = pd.to_datetime(선택예약구분_df['예약종료일'], format='%Y%m%d').dt.strftime('%Y/%m/%d')
-
-        df_display = 선택예약구분_df.sort_values(by=['예약시작일', '예약종료일'], ascending=False).copy().reset_index(drop=True)
+        df_display = reserve_df.sort_values(by=['예약시작일', '예약종료일'], ascending=False).copy().reset_index(drop=True)
+        for col in ('예약구분', '처리여부'):
+            df_display[col] = df_display[col].fillna('').str.strip()
+        예약구분리스트 = sorted(v for v in df_display['예약구분'].unique() if v)
+        처리여부리스트 = sorted(v for v in df_display['처리여부'].unique() if v)
+        df_display['_refresh_nonce'] = 0.0
 
         # Grid 옵션 생성
         gb = GridOptionsBuilder.from_dataframe(df_display)
-        # 예약구분 컬럼 숨기기
-        gb.configure_column('예약구분', hide=True)
         # 페이지당 20개 표시
         gb.configure_pagination(enabled=True, paginationPageSize=20)
         gb.configure_grid_options(domLayout='normal')
@@ -2804,27 +2809,17 @@ if len(output) > 0:
         gb.configure_grid_options(enableRangeSelection=True)
         gb.configure_grid_options(enableExcelExport=True)
 
-        # JS 코드: 첫 렌더링 시 모든 컬럼 자동 크기 맞춤 (컬럼명 포함)
-        auto_size_js = JsCode("""
-        function onFirstDataRendered(params) {
-            const allColumnIds = [];
-            params.columnApi.getAllColumns().forEach(function(column) {
-                allColumnIds.push(column.getId());
-            });
-            params.columnApi.autoSizeColumns(allColumnIds, false);
-        }
+        # 각 컬럼을 셀 내용·컬럼명이 모두 보이는 너비로 자동 맞춤
+        # 화면 밖 컬럼도 측정되도록 컬럼 가상화를 끄고, 데이터 렌더링/페이지 이동 후 전체 컬럼 자동 크기 재적용
+        auto_size_all_js = JsCode("""
+            function(params) { params.api.autoSizeAllColumns(false); }
         """)
-        gb.configure_grid_options(onFirstDataRendered=auto_size_js)
-
-        column_widths = {
-            '예약시작일': 60,
-            '예약종료일': 60,
-            '종목명': 140,
-            '예약번호': 70,
-            '예약단가': 80,
-            '예약수량': 70,
-            '처리여부': 70,
-        }
+        gb.configure_grid_options(
+            autoSizeStrategy={'type': 'fitCellContents', 'skipHeader': False},
+            suppressColumnVirtualisation=True,
+            onFirstDataRendered=auto_size_all_js,
+            onPaginationChanged=auto_size_all_js,
+        )
 
         # 숫자 포맷을 JS 코드로 적용 (정렬 문제 방지)
         number_format_js = JsCode("""
@@ -2837,11 +2832,12 @@ if len(output) > 0:
         """)
 
         # 숫자 포맷을 적용할 컬럼들 설정
-        for col, width in column_widths.items():
-            if col in ['예약단가', '예약수량']:
-                gb.configure_column(col, type=['numericColumn'], cellRenderer=number_format_js, width=width)
-            else:
-                gb.configure_column(col, width=width)
+        for col in ['예약단가', '예약수량']:
+            gb.configure_column(col, type=['numericColumn'], cellRenderer=number_format_js)
+
+        # 하단 툴바: 총건수 + 예약구분/처리여부 콤보 + 종목명 검색 + 새로고침
+        configure_grid_toolbar(gb, select_field='예약구분', select_options=예약구분리스트,
+                               extra_selects=[('처리여부', 처리여부리스트)])
 
         grid_options = gb.build()
 
@@ -2853,8 +2849,13 @@ if len(output) > 0:
             allow_unsafe_jscode=True,
             use_container_width=True,
             update_mode=GridUpdateMode.NO_UPDATE,
+            update_on=['filterChanged'],          # 툴바 새로고침 클릭 시에만 반환
+            should_grid_return=GRID_RETURN_GATE_JS,
+            server_sync_strategy='server_wins',  # 새로고침 시 서버 데이터로 갱신
             enable_enterprise_modules=True,  # 엑셀 다운로드 위해 필요
-            excel_export_mode='xlsx'         # 엑셀(xlsx)로 다운로드
+            excel_export_mode='xlsx',        # 엑셀(xlsx)로 다운로드
+            # 예약구분/처리여부 콤보 항목이 바뀌면 그리드를 새로 그림
+            key=f"kis_reserve_grid_{acct_no}_{'_'.join(예약구분리스트 + 처리여부리스트)}",
         )
 
 else:
