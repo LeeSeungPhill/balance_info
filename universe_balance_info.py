@@ -1696,7 +1696,12 @@ else:
             df0[label] = df0['코드'].map(lambda c: int(price_map[c][i] or 0) if c in price_map else 0.0)
 
         # 지지가손익금액: 지지가 도달 시 종목별 손익 ((지지가 - 매입단가) * 매입수량, 트레이딩풀 기준, 조회용)
-        df0['지지가손익금액'] = df0['코드'].map(lambda c: int(price_map[c][5] or 0) if c in price_map else 0.0)
+        # 비중(%) 다음 위치에 지지가손익금액 → 지지가손절율 순으로 표시
+        df0.insert(df0.columns.get_loc('비중(%)') + 1, '지지가손익금액',
+                   df0['코드'].map(lambda c: int(price_map[c][5] or 0) if c in price_map else 0.0))
+        # 지지가손절율: 매입금액 대비 지지가손익금액 비율(%)
+        df0.insert(df0.columns.get_loc('지지가손익금액') + 1, '지지가손절율',
+                   (df0['지지가손익금액'] / df0['매입금액'].where(df0['매입금액'] != 0) * 100).fillna(0.0).astype(float))
 
         # 예약종료일/예약단가/예약수량 (조회용, 예약이 없으면 빈값/0)
         reserve_dates = {c: v[6] or '' for c, v in price_map.items()}
@@ -1742,7 +1747,7 @@ else:
         )
 
         column_list = ['매입단가', '매입수량', '매입금액', '현재가', '평가금액', '손익률(%)', '손익금액', '비중(%)',
-                       '저항가', '지지가', '최종목표가', '최종이탈가', '지지가손익금액',
+                       '지지가손익금액', '지지가손절율', '저항가', '지지가', '최종목표가', '최종이탈가',
                        '예약단가', '예약수량']
 
         # 숫자 포맷을 JS 코드로 적용 (정렬 문제 방지)
@@ -1794,6 +1799,8 @@ else:
         for col in column_list:
             if col in ['손익률(%)', '비중(%)']:
                 gb.configure_column(col, type=['numericColumn'], cellRenderer=percent_format_js)
+            elif col == '지지가손절율':
+                gb.configure_column(col, type=['numericColumn'], cellRenderer=percent_format_js, cellStyle=pnl_style_js)
             elif col == '지지가손익금액':
                 gb.configure_column(col, type=['numericColumn'], cellRenderer=number_format_js, cellStyle=pnl_style_js)
             elif col in price_cols:
